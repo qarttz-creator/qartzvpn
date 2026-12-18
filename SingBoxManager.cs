@@ -106,6 +106,12 @@ public class SingBoxManager
         lock (_healthGate) _routeHealth[RouteKey(p)] = (RouteLabel(p), up);
     }
 
+    private bool? KnownUp(VlessProfile p)
+    {
+        lock (_healthGate)
+            return _routeHealth.TryGetValue(RouteKey(p), out var h) ? h.up : null;
+    }
+
     public SingBoxManager()
     {
         _baseDir = AppContext.BaseDirectory;
@@ -476,25 +482,26 @@ public class SingBoxManager
         catch { return false; }
     }
 
-    private (bool ok, int bytesRead, int elapsedMs, string? err) ProbePayload(
+    private (bool ok, bool headersOk, int bytesRead, int elapsedMs, string? err) ProbePayload(
         int timeoutMs,
         int? socksPort,
         string url,
         int minBytes,
         bool useRange = false,
-        bool anyResponse = false)
+        bool anyResponse = false,
+        int connectTimeoutMs = 3000)
     {
         int total = 0;
+        bool headersOk = false;
         var sw = Stopwatch.StartNew();
 
         try
         {
-            using var cts = new CancellationTokenSource(timeoutMs);
             using var handler = new SocketsHttpHandler
             {
                 AutomaticDecompression = DecompressionMethods.None,
                 AllowAutoRedirect = false,
-                ConnectTimeout = TimeSpan.FromMilliseconds(Math.Min(timeoutMs, 6000)),
+                ConnectTimeout = TimeSpan.FromMilliseconds(connectTimeoutMs),
                 PooledConnectionLifetime = TimeSpan.Zero,
             };
 
@@ -516,31 +523,35 @@ public class SingBoxManager
             if (useRange && minBytes > 0)
                 req.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(0, minBytes - 1);
 
+            using var headerCts = new CancellationTokenSource(connectTimeoutMs);
             using var resp = http.SendAsync(
                 req,
                 HttpCompletionOption.ResponseHeadersRead,
-                cts.Token).GetAwaiter().GetResult();
+                headerCts.Token).GetAwaiter().GetResult();
+
+            headersOk = true;
 
             if (anyResponse)
             {
                 if ((int)resp.StatusCode > 0)
-                    return (true, 0, Math.Max(1, (int)sw.ElapsedMilliseconds), null);
+                    return (true, headersOk, 0, Math.Max(1, (int)sw.ElapsedMilliseconds), null);
 
-                return (false, 0, Math.Max(1, (int)sw.ElapsedMilliseconds),
+                return (false, headersOk, 0, Math.Max(1, (int)sw.ElapsedMilliseconds),
                     $"HTTP {(int)resp.StatusCode}");
             }
 
             if (!resp.IsSuccessStatusCode)
-                return (false, 0, Math.Max(1, (int)sw.ElapsedMilliseconds),
+                return (false, headersOk, 0, Math.Max(1, (int)sw.ElapsedMilliseconds),
                     $"HTTP {(int)resp.StatusCode}");
 
-            using var stream = resp.Content.ReadAsStream(cts.Token);
+            using var readCts = new CancellationTokenSource(timeoutMs);
+            using var stream = resp.Content.ReadAsStream(readCts.Token);
             var buffer = new byte[8192];
 
             while (total < minBytes && !_userStopped)
             {
                 int toRead = Math.Min(buffer.Length, minBytes - total);
-                int read = stream.ReadAsync(buffer.AsMemory(0, toRead), cts.Token)
+                int read = stream.ReadAsync(buffer.AsMemory(0, toRead), readCts.Token)
                                  .GetAwaiter().GetResult();
                 if (read == 0)
                     break;
@@ -549,26 +560,33 @@ public class SingBoxManager
             }
 
             if (total >= minBytes)
-                return (true, total, Math.Max(1, (int)sw.ElapsedMilliseconds), null);
+                return (true, headersOk, total, Math.Max(1, (int)sw.ElapsedMilliseconds), null);
 
-            return (false, total, Math.Max(1, (int)sw.ElapsedMilliseconds),
+            return (false, headersOk, total, Math.Max(1, (int)sw.ElapsedMilliseconds),
                 $"оборвано на {total}/{minBytes} Б");
         }
         catch (Exception ex)
         {
-            return (false, total, Math.Max(1, (int)sw.ElapsedMilliseconds),
+            return (false, headersOk, total, Math.Max(1, (int)sw.ElapsedMilliseconds),
                 ex.InnerException?.Message ?? ex.Message);
         }
     }
 
-    private bool ProbeViaTun(int timeoutMs, out int elapsedMs, out string lastErr)
+    private bool ProbeViaTun(
+        int connectMs,
+        int readMs,
+        out int elapsedMs,
+        out string lastErr,
+        bool tryFallbackOnNoResponse = false)
     {
         var r1 = ProbePayload(
-            timeoutMs,
-            null,
-            ProbeUrlPrimary,
-            ProbeMinBytes,
-            useRange: false);
+            timeoutMs: readMs,
+            socksPort: null,
+            url: ProbeUrlPrimary,
+            minBytes: ProbeMinBytes,
+            useRange: false,
+            anyResponse: false,
+            connectTimeoutMs: connectMs);
 
         if (r1.ok)
         {
@@ -577,12 +595,21 @@ public class SingBoxManager
             return true;
         }
 
+        if (!r1.headersOk && !tryFallbackOnNoResponse)
+        {
+            elapsedMs = 0;
+            lastErr = $"cf: {r1.err} ({r1.bytesRead}Б)";
+            return false;
+        }
+
         var r2 = ProbePayload(
-            timeoutMs,
-            null,
-            ProbeUrlFallback,
-            ProbeMinBytes,
-            useRange: true);
+            timeoutMs: readMs,
+            socksPort: null,
+            url: ProbeUrlFallback,
+            minBytes: ProbeMinBytes,
+            useRange: true,
+            anyResponse: false,
+            connectTimeoutMs: connectMs);
 
         if (r2.ok)
         {
@@ -596,14 +623,19 @@ public class SingBoxManager
         return false;
     }
 
-    private bool ProbeActiveRouteViaTun(VlessProfile p, int perTryMs, int tries)
+    private bool ProbeActiveRouteViaTun(
+        VlessProfile p,
+        int connectMs,
+        int readMs,
+        int tries,
+        bool tryFallbackOnNoResponse = false)
     {
         for (int i = 0; i < tries; i++)
         {
             if (_userStopped)
                 return false;
 
-            if (ProbeViaTun(perTryMs, out var ms, out var err))
+            if (ProbeViaTun(connectMs, readMs, out var ms, out var err, tryFallbackOnNoResponse))
             {
                 L($"'{p.Name}': проверка через QartzTUN OK (≥{ProbeMinBytes / 1024} КБ, {ms} мс).");
                 return true;
@@ -627,7 +659,7 @@ public class SingBoxManager
     {
         _userStopped = false;
         _seatedByScan = false;
-        BeginConnect(new List<VlessProfile>(profiles), autoSwitch: true, startIndex: 0);
+        BeginConnect(SeatOrder(profiles, null), autoSwitch: true, startIndex: 0);
     }
 
     /// <summary>Применяет обновлённую подписку: если изменился набор IP шлюзов, пересобирает и
@@ -635,12 +667,32 @@ public class SingBoxManager
     public void ApplyUpdatedProfiles(List<VlessProfile> profiles)
     {
         if (profiles.Count == 0) return;
-        if (_main is { HasExited: false } && ServerCidrsKey(profiles) != _mainServerKey)
+        bool serversChanged = _main is { HasExited: false } && ServerCidrsKey(profiles) != _mainServerKey;
+        var active = _active;
+        var activeKey = active != null ? RouteKey(active) : null;
+        var matchingActive = activeKey != null
+            ? profiles.FirstOrDefault(p => RouteKey(p) == activeKey)
+            : null;
+
+        // Если TUN пересобирать не нужно, текущий провайдер жив и наш активный маршрут остался в подписке —
+        // просто обновляем список кандидатов на лету БЕЗ разрыва соединения и БЕЗ повторного перебора!
+        if (!serversChanged && matchingActive != null && _main is { HasExited: false } && _provider is { HasExited: false })
+        {
+            _candidates = new List<VlessProfile>(profiles);
+            _active = matchingActive;
+            L($"Подписка обновлена ({profiles.Count} маршр.), остаюсь на активном '{matchingActive.Name}'.");
+            return;
+        }
+
+        if (serversChanged)
         {
             L("Список IP шлюзов изменился — пересобираю main (TUN) под новую подписку.");
             StopMain();
         }
-        StartAuto(profiles);
+        // Если переподключение всё же нужно — ставим прежний активный (если он есть) и известные живые ПЕРВЫМИ!
+        _userStopped = false;
+        _seatedByScan = false;
+        BeginConnect(SeatOrder(profiles, matchingActive), autoSwitch: true, startIndex: 0);
     }
 
     private void BeginConnect(List<VlessProfile> cands, bool autoSwitch, int startIndex)
@@ -713,7 +765,7 @@ public class SingBoxManager
             if (_userStopped) { Teardown(); return; }
             if (!up) { SetHealth(p, false); StopProvider(); continue; }
 
-            if (!ProbeActiveRouteViaTun(p, 10000, 2))
+            if (!ProbeActiveRouteViaTun(p, connectMs: 3000, readMs: 6000, tries: 1, tryFallbackOnNoResponse: false))
             {
                 SetHealth(p, false);
                 L($"'{p.Name}': сквозная проверка через QartzTUN не прошла.");
@@ -795,7 +847,7 @@ public class SingBoxManager
         // Живой шлюз не бросаем из-за одного сбоя пробы: кратковременная потеря/нагрузка (в т.ч. фоновый
         // census) или троттлинг одного хоста — не повод рвать рабочее соединение. Подтверждаем двумя
         // независимыми хостами (≥64 КБ через QartzTUN) и терпим до 3 тиков подряд (~75с).
-        if (ProbeViaTun(8000, out _, out var tunErr)) { _probeFails = 0; return; }
+        if (ProbeViaTun(4000, 7000, out _, out var tunErr, tryFallbackOnNoResponse: true)) { _probeFails = 0; return; }
         _probeFails++;
         L($"Health-check через QartzTUN не прошёл ({_probeFails}/3): {tunErr}");
         if (_probeFails >= 3)
@@ -857,7 +909,7 @@ public class SingBoxManager
     // время ответа через QartzTUN (мс; 0 — не прошёл), с реальной вычиткой ≥64 КБ.
     private int TimedProbeTun()
     {
-        if (ProbeViaTun(10000, out var elapsedMs, out var err))
+        if (ProbeViaTun(4000, 7000, out var elapsedMs, out var err, tryFallbackOnNoResponse: true))
             return elapsedMs;
 
         L($"census: проверка через QartzTUN не прошла ({err}).");
@@ -874,19 +926,30 @@ public class SingBoxManager
         return alive.OrderBy(x => LoadOf(x.p) ?? 0).First().p;
     }
 
-    /// <summary>Порядок перебора при переподключении: сначала прежний (вдруг моргнул), затем живые
-    /// не перегруженные по пингу, затем перегруженные по нагрузке, затем без замеров — в исходном порядке.</summary>
+    /// <summary>Порядок перебора: прежний живой, затем известные живые ≤50% по пингу,
+    /// затем непроверенные ≤50%, затем перегруженные (>50%) по нагрузке, затем известные мёртвые.</summary>
     private List<VlessProfile> SeatOrder(List<VlessProfile> cands, VlessProfile? first)
     {
+        var result = new List<VlessProfile>(cands.Count);
         var rest = cands.Where(p => !ReferenceEquals(p, first)).ToList();
-        var measured = rest.Where(p => DelayOf(p) > 0).ToList();
-        var ordered = measured.Where(LoadOk).OrderBy(DelayOf)
-            .Concat(measured.Where(p => !LoadOk(p)).OrderBy(p => LoadOf(p) ?? 0))
-            .Concat(rest.Where(p => DelayOf(p) <= 0));
-        var outList = new List<VlessProfile>();
-        if (first != null) outList.Add(first);
-        outList.AddRange(ordered);
-        return outList;
+
+        if (first != null && KnownUp(first) != false)
+            result.Add(first);
+
+        result.AddRange(rest
+            .Where(p => KnownUp(p) == true && LoadOk(p))
+            .OrderBy(DelayOf));
+
+        result.AddRange(rest
+            .Where(p => KnownUp(p) == null && LoadOk(p)));
+
+        result.AddRange(rest
+            .Where(p => KnownUp(p) != false && !LoadOk(p))
+            .OrderBy(p => LoadOf(p) ?? 100));
+
+        result.AddRange(cands.Where(p => KnownUp(p) == false));
+
+        return result;
     }
 
     private void Steer()
@@ -1056,10 +1119,10 @@ public class SingBoxManager
             // census-awg.json не содержит DNS-резолвера, а AWG везёт только IP-пакеты.
             // Поэтому фоновый census AWG проверяется по IP без доменного резолва.
             // При реальном подключении AWG проверяется ProbeActiveRouteViaTun на 64 КБ через QartzTUN.
-            for (int i = 0; i < 3 && !ok; i++)
+            for (int i = 0; i < 2 && !ok; i++)
             {
                 if (_userStopped) break;
-                var r = ProbePayload(8000, CensusPort, "http://1.1.1.1", 0, anyResponse: true);
+                var r = ProbePayload(6000, CensusPort, "http://1.1.1.1", 0, anyResponse: true, connectTimeoutMs: 3000);
                 bytesRead = r.bytesRead;
                 lastErr = r.err;
                 if (r.ok) { ok = true; delayMs = r.elapsedMs; }
@@ -1067,16 +1130,21 @@ public class SingBoxManager
         }
         else
         {
-            var primary = ProbePayload(8000, CensusPort, ProbeUrlPrimary, ProbeMinBytes, useRange: false);
+            var primary = ProbePayload(6000, CensusPort, ProbeUrlPrimary, ProbeMinBytes, useRange: false, anyResponse: false, connectTimeoutMs: 3000);
             if (primary.ok)
             {
                 ok = true;
                 bytesRead = primary.bytesRead;
                 delayMs = primary.elapsedMs;
             }
+            else if (!primary.headersOk)
+            {
+                bytesRead = primary.bytesRead;
+                lastErr = primary.err;
+            }
             else
             {
-                var fallback = ProbePayload(8000, CensusPort, ProbeUrlFallback, ProbeMinBytes, useRange: true);
+                var fallback = ProbePayload(6000, CensusPort, ProbeUrlFallback, ProbeMinBytes, useRange: true, anyResponse: false, connectTimeoutMs: 3000);
                 if (fallback.ok)
                 {
                     ok = true;
