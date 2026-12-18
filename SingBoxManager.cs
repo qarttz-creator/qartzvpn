@@ -34,10 +34,14 @@ public class SingBoxManager
     private const int LogBufMax = 5000;
     private const int SocksPort = 24808;
     private const int CensusPort = 24809;   // scratch-порт для фонового скана маршрутов
+    private const int ProbeMinBytes = 65536;
+    private const string ProbeUrlPrimary = "https://speed.cloudflare.com/__down?bytes=65536";
+    private const string ProbeUrlFallback = "https://dl.google.com/chrome/install/ChromeStandaloneSetup64.exe";
 
     private readonly object _gate = new();
     private volatile bool _connecting;
     private volatile bool _userStopped;
+    private volatile bool _needMainRestart;
     private List<VlessProfile> _candidates = new();
     private string _mainServerKey = "";
     private bool _autoSwitch;
@@ -472,50 +476,142 @@ public class SingBoxManager
         catch { return false; }
     }
 
-    private bool Probe(int timeoutMs) => Probe(timeoutMs, SocksPort);
-    private bool Probe(int timeoutMs, int port) => Probe(timeoutMs, port, "http://www.gstatic.com/generate_204", anyResponse: false);
-
-    // url — что дёргаем; anyResponse=true: достаточно ЛЮБОГО HTTP-ответа (туннель донёс запрос и получил
-    // ответ). Это для censu-проба по IP, где 204 нет и, главное, не нужен резолв домена — для AWG это
-    // критично: он везёт только IP-пакеты, и домен через не-поднятый awg резолвить нечем.
-    private bool Probe(int timeoutMs, int port, string url, bool anyResponse)
+    private (bool ok, int bytesRead, int elapsedMs, string? err) ProbePayload(
+        int timeoutMs,
+        int? socksPort,
+        string url,
+        int minBytes,
+        bool useRange = false,
+        bool anyResponse = false)
     {
+        int total = 0;
+        var sw = Stopwatch.StartNew();
+
         try
         {
-            var handler = new SocketsHttpHandler
+            using var cts = new CancellationTokenSource(timeoutMs);
+            using var handler = new SocketsHttpHandler
             {
-                Proxy = new WebProxy($"socks5://127.0.0.1:{port}"),
-                UseProxy = true,
-                ConnectTimeout = TimeSpan.FromMilliseconds(Math.Min(timeoutMs, 8000)),
+                AutomaticDecompression = DecompressionMethods.None,
                 AllowAutoRedirect = false,
+                ConnectTimeout = TimeSpan.FromMilliseconds(Math.Min(timeoutMs, 6000)),
+                PooledConnectionLifetime = TimeSpan.Zero,
             };
-            using var http = new HttpClient(handler) { Timeout = TimeSpan.FromMilliseconds(timeoutMs) };
-            var r = http.GetAsync(url).GetAwaiter().GetResult();
-            return anyResponse || (int)r.StatusCode == 204 || r.IsSuccessStatusCode;
+
+            if (socksPort.HasValue)
+            {
+                handler.Proxy = new WebProxy($"socks5://127.0.0.1:{socksPort.Value}");
+                handler.UseProxy = true;
+            }
+            else
+            {
+                // Без SOCKS: запрос проходит через системный DNS и QartzTUN.
+                handler.UseProxy = false;
+            }
+
+            using var http = new HttpClient(handler);
+            using var req = new HttpRequestMessage(HttpMethod.Get, url);
+            req.Headers.AcceptEncoding.ParseAdd("identity");
+
+            if (useRange && minBytes > 0)
+                req.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(0, minBytes - 1);
+
+            using var resp = http.SendAsync(
+                req,
+                HttpCompletionOption.ResponseHeadersRead,
+                cts.Token).GetAwaiter().GetResult();
+
+            if (anyResponse)
+            {
+                if ((int)resp.StatusCode > 0)
+                    return (true, 0, Math.Max(1, (int)sw.ElapsedMilliseconds), null);
+
+                return (false, 0, Math.Max(1, (int)sw.ElapsedMilliseconds),
+                    $"HTTP {(int)resp.StatusCode}");
+            }
+
+            if (!resp.IsSuccessStatusCode)
+                return (false, 0, Math.Max(1, (int)sw.ElapsedMilliseconds),
+                    $"HTTP {(int)resp.StatusCode}");
+
+            using var stream = resp.Content.ReadAsStream(cts.Token);
+            var buffer = new byte[8192];
+
+            while (total < minBytes && !_userStopped)
+            {
+                int toRead = Math.Min(buffer.Length, minBytes - total);
+                int read = stream.ReadAsync(buffer.AsMemory(0, toRead), cts.Token)
+                                 .GetAwaiter().GetResult();
+                if (read == 0)
+                    break;
+
+                total += read;
+            }
+
+            if (total >= minBytes)
+                return (true, total, Math.Max(1, (int)sw.ElapsedMilliseconds), null);
+
+            return (false, total, Math.Max(1, (int)sw.ElapsedMilliseconds),
+                $"оборвано на {total}/{minBytes} Б");
         }
-        catch (Exception ex) { L("Probe: " + ex.Message); return false; }
+        catch (Exception ex)
+        {
+            return (false, total, Math.Max(1, (int)sw.ElapsedMilliseconds),
+                ex.InnerException?.Message ?? ex.Message);
+        }
     }
 
-    private bool ProbeOk(int perTryMs, int tries)
+    private bool ProbeViaTun(int timeoutMs, out int elapsedMs, out string lastErr)
     {
-        for (int i = 0; i < tries; i++)
+        var r1 = ProbePayload(
+            timeoutMs,
+            null,
+            ProbeUrlPrimary,
+            ProbeMinBytes,
+            useRange: false);
+
+        if (r1.ok)
         {
-            if (_userStopped) return false;
-            if (Probe(perTryMs)) return true;
+            elapsedMs = r1.elapsedMs;
+            lastErr = "";
+            return true;
         }
+
+        var r2 = ProbePayload(
+            timeoutMs,
+            null,
+            ProbeUrlFallback,
+            ProbeMinBytes,
+            useRange: true);
+
+        if (r2.ok)
+        {
+            elapsedMs = r2.elapsedMs;
+            lastErr = "";
+            return true;
+        }
+
+        elapsedMs = 0;
+        lastErr = $"cf: {r1.err} ({r1.bytesRead}Б); google: {r2.err} ({r2.bytesRead}Б)";
         return false;
     }
 
-    // AWG везёт только IP-пакеты и awg-provider.json не содержит DNS-резолвера — домен www.gstatic.com
-    // падает с "cannot marshal DNS message". Для AWG проверяем по IP (как в census).
-    private bool ProbeRouteOk(VlessProfile p, int perTryMs, int tries)
+    private bool ProbeActiveRouteViaTun(VlessProfile p, int perTryMs, int tries)
     {
-        if (p.Kind != ProfileKind.Awg) return ProbeOk(perTryMs, tries);
         for (int i = 0; i < tries; i++)
         {
-            if (_userStopped) return false;
-            if (Probe(perTryMs, SocksPort, "http://1.1.1.1", anyResponse: true)) return true;
+            if (_userStopped)
+                return false;
+
+            if (ProbeViaTun(perTryMs, out var ms, out var err))
+            {
+                L($"'{p.Name}': проверка через QartzTUN OK (≥{ProbeMinBytes / 1024} КБ, {ms} мс).");
+                return true;
+            }
+
+            L($"'{p.Name}': QartzTUN-проба {i + 1}/{tries} не прошла ({err}).");
         }
+
         return false;
     }
 
@@ -577,6 +673,16 @@ public class SingBoxManager
         _candidates = cands;
         _autoSwitch = autoSwitch;
 
+        if (_needMainRestart)
+        {
+            _needMainRestart = false;
+            if (_main is { HasExited: false })
+            {
+                L("Пересоздаю QartzTUN (_main) после сбоя проверки трафика.");
+                StopMain();
+            }
+        }
+
         // 1) Bring the TUN up first — kill switch is active from this point (no provider yet → traffic dropped).
         if (!(_main is { HasExited: false }))
         {
@@ -607,7 +713,13 @@ public class SingBoxManager
             if (_userStopped) { Teardown(); return; }
             if (!up) { SetHealth(p, false); StopProvider(); continue; }
 
-            if (!ProbeRouteOk(p, 8000, 2)) { SetHealth(p, false); L($"'{p.Name}': сквозная проверка не прошла."); StopProvider(); continue; }
+            if (!ProbeActiveRouteViaTun(p, 10000, 2))
+            {
+                SetHealth(p, false);
+                L($"'{p.Name}': сквозная проверка через QartzTUN не прошла.");
+                StopProvider();
+                continue;
+            }
             if (_userStopped) { Teardown(); return; }
 
             SetHealth(p, true);
@@ -622,6 +734,8 @@ public class SingBoxManager
         }
 
         // None worked — keep the TUN up (traffic stays blocked), retry shortly. No direct leak.
+        _needMainRestart = true;
+        L("Ни один шлюз не прошёл проверку через QartzTUN — пересоздам TUN-адаптер при повторе.");
         StopProvider();
         _active = null;
         StateChanged?.Invoke(false);
@@ -680,21 +794,17 @@ public class SingBoxManager
         if (!(_provider is { HasExited: false })) { HealthLost("провайдер упал"); return; }
         // Живой шлюз не бросаем из-за одного сбоя пробы: кратковременная потеря/нагрузка (в т.ч. фоновый
         // census) или троттлинг одного хоста — не повод рвать рабочее соединение. Подтверждаем двумя
-        // запросами к двум разным хостам и терпим до 3 тиков подряд (~75с), прежде чем переподключаться.
-        if (WatchdogProbe()) { _probeFails = 0; return; }
+        // независимыми хостами (≥64 КБ через QartzTUN) и терпим до 3 тиков подряд (~75с).
+        if (ProbeViaTun(8000, out _, out var tunErr)) { _probeFails = 0; return; }
         _probeFails++;
-        L($"Health-check не прошёл ({_probeFails}/3).");
-        if (_probeFails >= 3) { _probeFails = 0; HealthLost("нет ответа через туннель"); }
+        L($"Health-check через QartzTUN не прошёл ({_probeFails}/3): {tunErr}");
+        if (_probeFails >= 3)
+        {
+            _probeFails = 0;
+            _needMainRestart = true;
+            HealthLost($"нет трафика через QartzTUN ({tunErr})");
+        }
     }
-
-    // Терпимая проба живого туннеля: любой из двух независимых хостов ответил ⇒ туннель жив.
-    // Два хоста, чтобы точечный троттлинг/блокировка одного не читались как «связь потеряна».
-    private bool WatchdogProbe()
-        => _active?.Kind == ProfileKind.Awg
-            ? Probe(4000, SocksPort, "http://1.1.1.1", anyResponse: true)
-              || Probe(4000, SocksPort, "http://1.0.0.1", anyResponse: true)
-            : Probe(4000, SocksPort, "http://www.gstatic.com/generate_204", anyResponse: false)
-              || Probe(4000, SocksPort, "http://cp.cloudflare.com/generate_204", anyResponse: false);
 
     private void OnProcDied(string label)
     {
@@ -744,12 +854,14 @@ public class SingBoxManager
 
     private static bool LoadOk(VlessProfile p) => LoadOf(p) is not int l || l <= LoadLimit;
 
-    // время ответа через socks-порт (мс; 0 — не прошёл). Запрос по IP, без резолва — годится и для AWG.
-    private int TimedProbe(int port)
+    // время ответа через QartzTUN (мс; 0 — не прошёл), с реальной вычиткой ≥64 КБ.
+    private int TimedProbeTun()
     {
-        var sw = System.Diagnostics.Stopwatch.StartNew();
-        bool ok = Probe(5000, port, "http://1.1.1.1", anyResponse: true);
-        return ok ? Math.Max(1, (int)sw.ElapsedMilliseconds) : 0;
+        if (ProbeViaTun(10000, out var elapsedMs, out var err))
+            return elapsedMs;
+
+        L($"census: проверка через QartzTUN не прошла ({err}).");
+        return 0;
     }
 
     /// <summary>Правило посадки: лучший маршрут или null, если пингов ещё нет.</summary>
@@ -896,7 +1008,7 @@ public class SingBoxManager
             if (active != null && ReferenceEquals(p, active))
             {
                 SetHealth(p, true);
-                SetDelay(p, TimedProbe(SocksPort));
+                SetDelay(p, TimedProbeTun());
                 continue;
             }
 
@@ -936,13 +1048,51 @@ public class SingBoxManager
         if (!started) { StopCensusProc(); return false; }
 
         bool ok = false;
-        // проба по IP + «любой ответ»: без резолва домена (иначе AWG, который везёт только IP, валит
-        // проверку). 3 попытки по 8с — AWG-хендшейку нужно время на первый коннект.
-        for (int i = 0; i < 3 && !ok; i++) { if (_userStopped) break; ok = Probe(8000, CensusPort, "http://1.1.1.1", anyResponse: true); }
-        // пинг — второй запрос по уже поднятому маршруту (первый включал хендшейк)
-        if (ok) delayMs = TimedProbe(CensusPort);
+        int bytesRead = 0;
+        string? lastErr = null;
+
+        if (p.Kind == ProfileKind.Awg)
+        {
+            // census-awg.json не содержит DNS-резолвера, а AWG везёт только IP-пакеты.
+            // Поэтому фоновый census AWG проверяется по IP без доменного резолва.
+            // При реальном подключении AWG проверяется ProbeActiveRouteViaTun на 64 КБ через QartzTUN.
+            for (int i = 0; i < 3 && !ok; i++)
+            {
+                if (_userStopped) break;
+                var r = ProbePayload(8000, CensusPort, "http://1.1.1.1", 0, anyResponse: true);
+                bytesRead = r.bytesRead;
+                lastErr = r.err;
+                if (r.ok) { ok = true; delayMs = r.elapsedMs; }
+            }
+        }
+        else
+        {
+            var primary = ProbePayload(8000, CensusPort, ProbeUrlPrimary, ProbeMinBytes, useRange: false);
+            if (primary.ok)
+            {
+                ok = true;
+                bytesRead = primary.bytesRead;
+                delayMs = primary.elapsedMs;
+            }
+            else
+            {
+                var fallback = ProbePayload(8000, CensusPort, ProbeUrlFallback, ProbeMinBytes, useRange: true);
+                if (fallback.ok)
+                {
+                    ok = true;
+                    bytesRead = fallback.bytesRead;
+                    delayMs = fallback.elapsedMs;
+                }
+                else
+                {
+                    bytesRead = primary.bytesRead + fallback.bytesRead;
+                    lastErr = $"cf: {primary.err} ({primary.bytesRead}Б); google: {fallback.err} ({fallback.bytesRead}Б)";
+                }
+            }
+        }
+
         StopCensusProc();
-        L($"census '{p.Name}': {(ok ? $"жив, {delayMs} мс" : "мёртв")}");
+        L(ok ? $"census '{p.Name}': жив, {delayMs} мс" : $"census '{p.Name}': мёртв ({lastErr}, прочитано {bytesRead}Б)");
         return ok;
     }
 
@@ -1003,6 +1153,7 @@ public class SingBoxManager
     public void Stop()
     {
         _userStopped = true;
+        _needMainRestart = false;
         StopWatchdog();
         StopRetry();
         StopCensus();
